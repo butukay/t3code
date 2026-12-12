@@ -46,6 +46,13 @@ import { Alert, AlertTitle } from "../ui/alert";
 import { Popover, PopoverCreateHandle, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { PaceIcon, ResetCreditDialog, barColor, usePaceMark, useResetCredit } from "./UsageLimits";
 import {
+  buildHttpQuotaPools,
+  formatUnavailableHttpQuotaAccount,
+  isHttpQuotaCardSource,
+  splitQuotaWindowLabel,
+  type HttpQuotaSource,
+} from "./httpQuotaCards";
+import {
   collectExternalUsageLinks,
   collectLimitNotices,
   cursorUsageWindowDetails,
@@ -691,12 +698,14 @@ function PoolWindowCard({
   color,
   now,
   label,
+  subtitle,
   description,
 }: {
   readonly pool: LimitPoolWindow;
   readonly color: string;
   readonly now: number;
   readonly label?: string | null | undefined;
+  readonly subtitle?: string | undefined;
   readonly description?: string | undefined;
 }) {
   const showUsed = useClientSettings((settings) => settings.usageLimitsShowUsed);
@@ -731,6 +740,11 @@ function PoolWindowCard({
               </span>{" "}
               in <Var>{formatDuration(nextRefill.at - now, m)}</Var>
             </T>
+          </span>
+        ) : null}
+        {subtitle ? (
+          <span className="text-xs text-muted-foreground tabular-nums whitespace-pre-line">
+            {subtitle}
           </span>
         ) : null}
       </div>
@@ -848,6 +862,45 @@ function PoolSection({
   );
 }
 
+function HttpQuotaCardSection({
+  source,
+  pools,
+  unavailable,
+  now,
+}: {
+  readonly source: HttpQuotaSource;
+  readonly pools: readonly LimitPool[];
+  readonly unavailable: readonly LimitAccount[];
+  readonly now: number;
+}) {
+  const m = useMessages();
+  return (
+    <section className="flex flex-col gap-3">
+      <h2 className="text-sm font-medium text-foreground">{source.label}</h2>
+      {pools.flatMap((provider) =>
+        provider.windows.map((pool) => {
+          const { title, subtitle } = splitQuotaWindowLabel(pool.label);
+          return (
+            <PoolWindowCard
+              key={`${pool.kind}:${pool.id}`}
+              pool={pool}
+              color="var(--primary)"
+              now={now}
+              label={title}
+              subtitle={subtitle}
+            />
+          );
+        }),
+      )}
+      {unavailable.map((account) => (
+        <p key={account.key} className="text-sm text-muted-foreground">
+          {formatUnavailableHttpQuotaAccount(account, m)}
+        </p>
+      ))}
+    </section>
+  );
+}
+
 export function UsageLimitsPooled({
   presentations,
   now,
@@ -862,6 +915,15 @@ export function UsageLimitsPooled({
   const segmentPopoverActions = useRef<PopoverPrimitive.Root.Actions | null>(null);
   const pools = collectLimitPools(collectLimitAccounts(presentations), now);
   const quotaSources = collectHttpQuotaSources(presentations);
+  const httpQuotaCardEntries = new Map(
+    quotaSources
+      .filter(isHttpQuotaCardSource)
+      .map((source) => [source.key, buildHttpQuotaPools(source, now)] as const),
+  );
+  const popoverPools = [
+    ...pools,
+    ...[...httpQuotaCardEntries.values()].flatMap((entry) => entry.pools),
+  ];
   const notices = collectLimitNotices(presentations, m);
   const externalLinks = collectExternalUsageLinks(presentations, m);
   const unplacedLinks = externalLinks.filter(
@@ -887,6 +949,48 @@ export function UsageLimitsPooled({
             />
           </Fragment>
         ))}
+        {quotaSources.map((source) => {
+          const cardEntry = httpQuotaCardEntries.get(source.key);
+          if (cardEntry) {
+            return (
+              <HttpQuotaCardSection
+                key={source.key}
+                source={source}
+                pools={cardEntry.pools}
+                unavailable={cardEntry.unavailable}
+                now={now}
+              />
+            );
+          }
+          return (
+            <section key={source.key} className="space-y-3 rounded-xl border p-4">
+              <h2 className="text-sm font-medium">{source.label}</h2>
+              {source.quotaAccounts?.map((account) => (
+                <div key={account.id} className="space-y-1">
+                  <h3 className="text-sm font-medium">{account.label}</h3>
+                  {account.windows.map((window) => {
+                    const remaining = remainingPercent(window);
+                    const reset = formatResetsIn(window, now, m);
+                    return (
+                      <div
+                        key={window.id}
+                        className="flex justify-between gap-3 text-sm text-muted-foreground"
+                      >
+                        <span>{window.label}</span>
+                        <span>
+                          {showUsed
+                            ? gt`${{ used: usageLimitDisplayPercent(remaining, true) }}% used`
+                            : gt`${{ remaining }}% left`}
+                          {reset ? ` · ${reset}` : ""}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              ))}
+            </section>
+          );
+        })}
       </SegmentPopoverContext>
       <Popover handle={segmentPopover} actionsRef={segmentPopoverActions}>
         {({ payload }) =>
@@ -895,41 +999,13 @@ export function UsageLimitsPooled({
               handle={segmentPopover}
               actions={segmentPopoverActions}
               payload={payload}
-              pools={pools}
+              pools={popoverPools}
               presentations={presentations}
               now={now}
             />
           ) : null
         }
       </Popover>
-      {quotaSources.map((source) => (
-        <section key={source.key} className="space-y-3 rounded-xl border p-4">
-          <h2 className="text-sm font-medium">{source.label}</h2>
-          {source.quotaAccounts?.map((account) => (
-            <div key={account.id} className="space-y-1">
-              <h3 className="text-sm font-medium">{account.label}</h3>
-              {account.windows.map((window) => {
-                const remaining = remainingPercent(window);
-                const reset = formatResetsIn(window, now, m);
-                return (
-                  <div
-                    key={window.id}
-                    className="flex justify-between gap-3 text-sm text-muted-foreground"
-                  >
-                    <span>{window.label}</span>
-                    <span>
-                      {showUsed
-                        ? gt`${{ used: usageLimitDisplayPercent(remaining, true) }}% used`
-                        : gt`${{ remaining }}% left`}
-                      {reset ? ` · ${reset}` : ""}
-                    </span>
-                  </div>
-                );
-              })}
-            </div>
-          ))}
-        </section>
-      ))}
       {unplacedLinks.map((link) => (
         <section
           key={`${link.driver}:${link.url}`}
