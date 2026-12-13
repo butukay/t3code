@@ -1,6 +1,12 @@
-import { TrimmedNonEmptyString } from "@t3tools/contracts/baseSchemas";
-import type { OrchestrationV2UserInputQuestion } from "@t3tools/contracts/orchestrationV2";
-import type { AcpAdapterFlavor } from "@t3tools/provider-acp/server/adapter";
+import { NonNegativeInt, TrimmedNonEmptyString } from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2ProviderGoal,
+  OrchestrationV2UserInputQuestion,
+} from "@t3tools/contracts/orchestrationV2";
+import type {
+  AcpAdapterExtensionContext,
+  AcpAdapterFlavor,
+} from "@t3tools/provider-acp/server/adapter";
 import * as Schema from "effect/Schema";
 
 const isForm = Schema.is(
@@ -65,3 +71,58 @@ export const extractOmpElicitationForm: NonNullable<AcpAdapterFlavor["extractEli
     },
   };
 };
+
+const OmpGoalPayload = Schema.Struct({
+  objective: TrimmedNonEmptyString,
+  status: Schema.Literals(["active", "paused", "budget-limited", "complete", "dropped"]),
+  tokensUsed: Schema.optional(Schema.Number),
+  tokenBudget: Schema.optional(Schema.NullOr(Schema.Number)),
+  timeUsedSeconds: Schema.optional(Schema.Number),
+});
+
+const OmpGoalUpdateNotification = Schema.Struct({
+  sessionId: Schema.String,
+  goal: Schema.NullOr(OmpGoalPayload),
+});
+
+function toNonNegativeInt(value: number): typeof NonNegativeInt.Type {
+  return NonNegativeInt.make(Math.max(0, Math.floor(value)));
+}
+
+export function normalizeOmpGoalPayload(
+  payload: typeof OmpGoalPayload.Type | null,
+): OrchestrationV2ProviderGoal | null {
+  if (payload === null || payload.status === "dropped") return null;
+  const status = payload.status === "budget-limited" ? "budget_limited" : payload.status;
+  return {
+    objective: payload.objective,
+    status,
+    ...(payload.tokensUsed !== undefined && Number.isFinite(payload.tokensUsed)
+      ? { tokensUsed: toNonNegativeInt(payload.tokensUsed) }
+      : {}),
+    ...(payload.tokenBudget !== undefined
+      ? {
+          tokenBudget:
+            payload.tokenBudget !== null && Number.isFinite(payload.tokenBudget)
+              ? toNonNegativeInt(payload.tokenBudget)
+              : null,
+        }
+      : {}),
+    ...(payload.timeUsedSeconds !== undefined && Number.isFinite(payload.timeUsedSeconds)
+      ? { timeUsedSeconds: toNonNegativeInt(payload.timeUsedSeconds) }
+      : {}),
+  };
+}
+
+/** OMP reports native `/goal` lifecycle changes through `_omp/goal/update`. */
+export function registerOmpAcpExtensions(context: AcpAdapterExtensionContext) {
+  return context.runtime.handleExtNotification(
+    "_omp/goal/update",
+    OmpGoalUpdateNotification,
+    (notice) =>
+      context.reportGoal({
+        sessionId: notice.sessionId,
+        goal: normalizeOmpGoalPayload(notice.goal),
+      }),
+  );
+}
