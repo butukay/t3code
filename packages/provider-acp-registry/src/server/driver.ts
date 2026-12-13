@@ -709,19 +709,23 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
       environment,
       hostEnvironment,
     );
+    const snapshotSupportsNativeGoalsRef = yield* Ref.make<Effect.Effect<boolean>>(
+      Effect.succeed(false),
+    );
     const orchestrationAdapter = yield* makeLazyProviderAdapter({
       instanceId,
       driver: DRIVER_KIND,
       planSelectionTransition: (transition) => Effect.succeed(acpSelectionTransition(transition)),
       loadModule: () => import("./adapter.ts"),
-      create: ({ AcpRegistryAdapterDriver }) =>
-        AcpRegistryAdapterDriver.create({
+      create: ({ createAcpRegistryAdapterFromDriverInput }) =>
+        createAcpRegistryAdapterFromDriverInput({
           instanceId,
           displayName,
           accentColor,
           environment,
           enabled,
           config,
+          supportsNativeGoals: Ref.get(snapshotSupportsNativeGoalsRef).pipe(Effect.flatten),
         }),
     });
     const readinessInput = {
@@ -1236,6 +1240,12 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
 
     const sessionPages = yield* makeAcpRegistrySessionPages.pipe(
       Effect.provideService(SecureRandom.SecureRandom, random),
+    );
+    yield* Ref.set(
+      snapshotSupportsNativeGoalsRef,
+      snapshot.getSnapshot.pipe(
+        Effect.map((current) => current.slashCommands.some((command) => command.name === "goal")),
+      ),
     );
     const provideAcpManagementServices = <A, E>(
       effect: Effect.Effect<
