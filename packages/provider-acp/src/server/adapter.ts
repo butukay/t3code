@@ -19,6 +19,7 @@ import {
   type OrchestrationV2PlanStep,
   type OrchestrationV2ProviderCapabilities,
   type OrchestrationV2ProviderFailure,
+  type OrchestrationV2ProviderGoal,
   type OrchestrationV2ProviderRetry,
   type OrchestrationV2ProviderSession,
   type OrchestrationV2ProviderThread,
@@ -334,6 +335,11 @@ export interface AcpAdapterExtensionContext {
   readonly reportProviderRetry: (input: {
     readonly sessionId: string;
     readonly failure: OrchestrationV2ProviderFailure;
+  }) => Effect.Effect<void>;
+  /** Reports native goal state updates emitted through an agent-specific ACP extension. */
+  readonly reportGoal: (notice: {
+    readonly sessionId: string;
+    readonly goal: OrchestrationV2ProviderGoal | null;
   }) => Effect.Effect<void>;
   readonly finishSubagent: (notice: {
     readonly sessionId: string;
@@ -3070,6 +3076,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         const providerThreadByNativeSessionId = yield* Ref.make(
           new Map<string, OrchestrationV2ProviderThread>(),
         );
+        const reportedNativeGoalsBySessionId = yield* Ref.make(
+          new Map<string, OrchestrationV2ProviderGoal | null>(),
+        );
         const nativeBuildConfigurationBySessionId = new Map<string, AcpNativeBuildConfiguration>();
         const plansBySessionId = new Map<string, ActiveAcpTurn["plans"]>();
         const initialSessionActivationFailure = yield* Ref.make<{
@@ -3728,8 +3737,12 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             ...listed.filter((task) => task.kind !== "subagent"),
             ...parkedGoalTasks(sessionId),
           ];
+          const hasReportedNativeGoal = (yield* Ref.get(reportedNativeGoalsBySessionId)).has(
+            sessionId,
+          );
           const carryover = yield* Ref.get(carryoverSubagents);
           const goalContinues =
+            hasReportedNativeGoal ||
             pendingBackgroundTasks.length > 0 ||
             (yield* goalHasPendingWork(carryover?.subagents ?? [], options));
           if (goalContinues && pendingBackgroundTasks.length === listed.length) return;
@@ -4253,6 +4266,32 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             }),
           });
           if (status !== "running") context.providerRetry = undefined;
+        });
+
+        const reportGoal = Effect.fnUntraced(function* (notice: {
+          readonly sessionId: string;
+          readonly goal: OrchestrationV2ProviderGoal | null;
+        }) {
+          yield* Ref.update(reportedNativeGoalsBySessionId, (current) =>
+            new Map(current).set(notice.sessionId, notice.goal),
+          );
+          const knownProviderThread = (yield* Ref.get(providerThreadByNativeSessionId)).get(
+            notice.sessionId,
+          );
+          if (knownProviderThread === undefined) return;
+          const updated: OrchestrationV2ProviderThread = {
+            ...knownProviderThread,
+            goal: notice.goal,
+            updatedAt: yield* DateTime.now,
+          };
+          yield* Ref.update(providerThreadByNativeSessionId, (current) =>
+            new Map(current).set(notice.sessionId, updated),
+          );
+          yield* emitProviderEvent({
+            type: "provider_thread.updated",
+            driver,
+            providerThread: updated,
+          });
         });
 
         const reportProviderRetry = Effect.fnUntraced(function* (notice: {
@@ -9619,6 +9658,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 runRuntimeCallbackAtGeneration(handlerGeneration, reportProviderRetry(notice)).pipe(
                   Effect.asVoid,
                 ),
+              reportGoal: (notice) =>
+                runRuntimeCallbackAtGeneration(handlerGeneration, reportGoal(notice)).pipe(
+                  Effect.asVoid,
+                ),
               finishSubagent: (notice) =>
                 runRuntimeCallbackAtGeneration(
                   handlerGeneration,
@@ -10890,10 +10933,15 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             threadId: context.input.threadId,
             providerTurn: turn,
           });
+          // Agents without native goal notifications keep a /goal only while pending work can
+          // continue it; agents that report native goal state via `reportGoal` keep their state.
           const previousProviderThread = (yield* Ref.get(providerThreadByNativeSessionId)).get(
             context.nativeThreadId,
           );
           const activeGoal = (previousProviderThread ?? context.input.providerThread).goal ?? null;
+          const reportedNativeGoals = yield* Ref.get(reportedNativeGoalsBySessionId);
+          const hasReportedNativeGoal = reportedNativeGoals.has(context.nativeThreadId);
+          const reportedNativeGoal = reportedNativeGoals.get(context.nativeThreadId) ?? null;
           const pendingBackgroundTasks: Array<OrchestrationV2PendingBackgroundTask> =
             (settledStatus === "completed" || options?.keepsBackgroundWork === true) &&
             !directStopQuarantine
@@ -10933,9 +10981,11 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             ...(pendingBackgroundTasks.length > 0 || hadPendingBackgroundTasks
               ? { pendingBackgroundTasks }
               : {}),
-            ...(activeGoal !== null || context.input.providerThread.goal != null
-              ? { goal: goalContinues ? activeGoal : null }
-              : {}),
+            ...(hasReportedNativeGoal
+              ? { goal: reportedNativeGoal }
+              : activeGoal !== null || context.input.providerThread.goal != null
+                ? { goal: goalContinues ? activeGoal : null }
+                : {}),
             updatedAt: now,
           };
           yield* Ref.update(providerThreadByNativeSessionId, (current) =>
@@ -12496,19 +12546,26 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             const runningAwaitedTaskIds = new Set(
               (yield* pendingDetachedAwaitedTasks(requestedSessionId)).map((task) => task.taskId),
             );
+            const reportedNativeGoalsOnStart = yield* Ref.get(reportedNativeGoalsBySessionId);
+            const hasReportedNativeGoalOnStart = reportedNativeGoalsOnStart.has(requestedSessionId);
+            const reportedNativeGoalOnStart =
+              reportedNativeGoalsOnStart.get(requestedSessionId) ?? null;
             const knownPendingBackgroundTasks = (
               turnInput.providerThread.pendingBackgroundTasks ??
               previousProviderThread?.pendingBackgroundTasks
             )?.filter((task) => task.awaited !== true || runningAwaitedTaskIds.has(task.taskId));
             // Settling and refreshSettledGoal drop a goal nothing can continue, so a cached one is live.
+            // Agents that push native goal updates via `reportGoal` keep their reported state across turns.
             const goal =
               goalCommand?.type === "set"
                 ? { objective: goalCommand.objective, status: "active" as const }
-                : previousProviderThread !== undefined
-                  ? previousProviderThread.goal
-                  : isContinuationTurn || turnInput.restartContinuationOfRunId !== undefined
-                    ? turnInput.providerThread.goal
-                    : null;
+                : hasReportedNativeGoalOnStart
+                  ? reportedNativeGoalOnStart
+                  : previousProviderThread !== undefined
+                    ? previousProviderThread.goal
+                    : isContinuationTurn || turnInput.restartContinuationOfRunId !== undefined
+                      ? turnInput.providerThread.goal
+                      : null;
             const activeProviderThread: OrchestrationV2ProviderThread = {
               ...resolvedProviderThread,
               providerSessionId: input.providerSessionId,
@@ -12518,7 +12575,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               ...(knownPendingBackgroundTasks === undefined
                 ? {}
                 : { pendingBackgroundTasks: knownPendingBackgroundTasks }),
-              ...(goal != null || turnInput.providerThread.goal != null
+              ...(hasReportedNativeGoalOnStart ||
+              goal != null ||
+              turnInput.providerThread.goal != null
                 ? { goal: goal ?? null }
                 : {}),
               updatedAt: startedAt,
@@ -13250,10 +13309,26 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   });
                   const contextUsage =
                     (yield* Ref.get(contextUsageBySessionId)).get(sessionId) ?? null;
+                  const reportedGoalOnEnsure = (yield* Ref.get(reportedNativeGoalsBySessionId)).get(
+                    sessionId,
+                  );
                   const providerThread =
                     threadInput.existingProviderThread !== undefined
-                      ? { ...created, contextUsage, id: threadInput.existingProviderThread.id }
-                      : { ...created, contextUsage };
+                      ? {
+                          ...created,
+                          contextUsage,
+                          id: threadInput.existingProviderThread.id,
+                          ...(reportedGoalOnEnsure === undefined
+                            ? {}
+                            : { goal: reportedGoalOnEnsure }),
+                        }
+                      : {
+                          ...created,
+                          contextUsage,
+                          ...(reportedGoalOnEnsure === undefined
+                            ? {}
+                            : { goal: reportedGoalOnEnsure }),
+                        };
                   yield* Ref.update(providerThreadByNativeSessionId, (current) =>
                     new Map(current).set(sessionId, providerThread),
                   );

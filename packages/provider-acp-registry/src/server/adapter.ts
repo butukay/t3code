@@ -8,7 +8,7 @@ import {
 } from "./devinAcp.ts";
 import { extractDroidElicitationForm } from "./droidAcp.ts";
 import { makeKimiPromptOutcomeWatch } from "./kimiAcp.ts";
-import { extractOmpElicitationForm } from "./ompAcp.ts";
+import { extractOmpElicitationForm, registerOmpAcpExtensions } from "./ompAcp.ts";
 import { extractOpenCodeElicitationForm } from "./opencodeAcp.ts";
 import { extractAcpSubagentSessionEvent } from "./subagentSessions.ts";
 import {
@@ -33,6 +33,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -88,6 +89,7 @@ export interface AcpRegistryAdapterOptions {
     ChildProcessSpawner.ChildProcessSpawner | Scope.Scope
   >;
   readonly continuationRequests?: Parameters<typeof makeAcpAdapter>[0]["continuationRequests"];
+  readonly supportsNativeGoals?: Effect.Effect<boolean>;
   readonly assertComplete?: Effect.Effect<void, EffectAcpErrors.AcpError>;
 }
 
@@ -271,6 +273,7 @@ export const makeAcpRegistryAdapter = Effect.fn("makeAcpRegistryAdapter")(functi
     ? yield* makeKimiPromptOutcomeWatch(options.environment.KIMI_CODE_HOME)
     : undefined;
   const copilotRouting = isCopilot ? makeCopilotSubagentRouting() : undefined;
+  const liveAdvertisesGoal = yield* Ref.make<boolean | null>(null);
   // Copilot CLI 1.0.105 rejects stdio MCP servers from the client, and Command Code cannot
   // start the stdio bridge on Windows (it spawns MCP commands through cmd.exe, which splits
   // the unquoted "T3 Code (Beta).exe" path). Both take T3's MCP endpoint over ACP HTTP.
@@ -313,9 +316,19 @@ export const makeAcpRegistryAdapter = Effect.fn("makeAcpRegistryAdapter")(functi
                 ),
             ),
         }),
-    ...(isVibe ? { registerExtensions: registerMistralVibeAcpExtensions } : {}),
     // Both take effect only when the agent negotiates ACP v2.
     followAgentWorkState: true,
+    supportsNativeGoals: Ref.get(liveAdvertisesGoal).pipe(
+      Effect.filterOrElse(
+        (live): live is boolean => live !== null,
+        () => options.supportsNativeGoals ?? Effect.succeed(false),
+      ),
+    ),
+    ...(isVibe
+      ? { registerExtensions: registerMistralVibeAcpExtensions }
+      : isOmp
+        ? { registerExtensions: registerOmpAcpExtensions }
+        : {}),
     extractSubagentSessionEvent: extractAcpSubagentSessionEvent,
     ...(isClaude
       ? {
@@ -359,14 +372,22 @@ export const makeAcpRegistryAdapter = Effect.fn("makeAcpRegistryAdapter")(functi
         }),
     mcpOverHttp: useHttpMcpServers,
     makeRuntime: options.makeRuntime ?? makeAcpRegistryRuntime(runtimeOptions, catalog),
+    onAvailableCommandsUpdate: (commands) => {
+      const normalized = normalizeAcpRegistryCommands(commands);
+      return Ref.set(
+        liveAdvertisesGoal,
+        normalized.slashCommands.some((command) => command.name === "goal"),
+      ).pipe(
+        Effect.andThen(
+          runtimeCoordinator === undefined
+            ? Effect.void
+            : runtimeCoordinator.publishAvailableCommands(options.instanceId, normalized),
+        ),
+      );
+    },
     ...(runtimeCoordinator === undefined
       ? {}
       : {
-          onAvailableCommandsUpdate: (commands) =>
-            runtimeCoordinator.publishAvailableCommands(
-              options.instanceId,
-              normalizeAcpRegistryCommands(commands),
-            ),
           ...(isDevin
             ? {
                 rewriteUserText: (text) =>
@@ -471,41 +492,50 @@ export type AcpRegistryAdapterDriverEnv =
   | ProviderEventLoggers.ProviderEventLoggers
   | ProviderHost.ProviderHost;
 
+export const createAcpRegistryAdapterFromDriverInput = Effect.fn("AcpRegistryAdapterDriver.create")(
+  function* (
+    input: ProviderAdapterDriverCreateInput<AcpRegistrySettings> & {
+      readonly supportsNativeGoals?: Effect.Effect<boolean>;
+    },
+  ) {
+    const hostEnvironment = yield* HostProcess.Environment;
+    const selfInvocation = yield* resolveSelfInvocation();
+    const providerEventLoggers = yield* ProviderEventLoggers.ProviderEventLoggers;
+    const makeNativeLogger = yield* makeAcpNativeLoggerFactory();
+    return yield* makeAcpRegistryAdapter({
+      instanceId: input.instanceId,
+      settings: { ...input.config, enabled: input.enabled },
+      environment: yield* mergeProviderInstanceEnvironment(input.environment, hostEnvironment),
+      selfInvocation,
+      continuationRequests: yield* ProviderContinuationRequests.ProviderContinuationRequests,
+      ...(input.supportsNativeGoals === undefined
+        ? {}
+        : { supportsNativeGoals: input.supportsNativeGoals }),
+      nativeLogging: (threadId) =>
+        makeNativeLogger({
+          nativeEventLogger: providerEventLoggers.native,
+          provider: ACP_REGISTRY_PROVIDER,
+          threadId,
+        }),
+    });
+  },
+  (effect, input) =>
+    effect.pipe(
+      Effect.mapError(
+        (cause) =>
+          new ProviderAdapterDriverCreateError({
+            driver: ACP_REGISTRY_PROVIDER,
+            instanceId: input.instanceId,
+            detail: "Failed to create ACP Registry adapter.",
+            cause,
+          }),
+      ),
+    ),
+);
+
 export const AcpRegistryAdapterDriver: ProviderAdapterDriver<
   AcpRegistrySettings,
   AcpRegistryAdapterDriverEnv
 > = {
-  create: Effect.fn("AcpRegistryAdapterDriver.create")(
-    function* (input: ProviderAdapterDriverCreateInput<AcpRegistrySettings>) {
-      const hostEnvironment = yield* HostProcess.Environment;
-      const selfInvocation = yield* resolveSelfInvocation();
-      const providerEventLoggers = yield* ProviderEventLoggers.ProviderEventLoggers;
-      const makeNativeLogger = yield* makeAcpNativeLoggerFactory();
-      return yield* makeAcpRegistryAdapter({
-        instanceId: input.instanceId,
-        settings: { ...input.config, enabled: input.enabled },
-        environment: yield* mergeProviderInstanceEnvironment(input.environment, hostEnvironment),
-        selfInvocation,
-        continuationRequests: yield* ProviderContinuationRequests.ProviderContinuationRequests,
-        nativeLogging: (threadId) =>
-          makeNativeLogger({
-            nativeEventLogger: providerEventLoggers.native,
-            provider: ACP_REGISTRY_PROVIDER,
-            threadId,
-          }),
-      });
-    },
-    (effect, input) =>
-      effect.pipe(
-        Effect.mapError(
-          (cause) =>
-            new ProviderAdapterDriverCreateError({
-              driver: ACP_REGISTRY_PROVIDER,
-              instanceId: input.instanceId,
-              detail: "Failed to create ACP Registry adapter.",
-              cause,
-            }),
-        ),
-      ),
-  ),
+  create: createAcpRegistryAdapterFromDriverInput,
 };

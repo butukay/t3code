@@ -2902,4 +2902,64 @@ describe("AcpRegistryAdapter", () => {
         });
       }).pipe(Effect.provide(layerTest)),
   );
+
+  it.effect(
+    "enables supportsNativeGoals when OMP advertises /goal and preserves _omp/goal/update state across turns",
+    () =>
+      Effect.gen(function* () {
+        const sessionId = "omp-goal-session-1";
+        const reg = yield* openRegistryHarness({
+          instanceId: ProviderInstanceId.make("acpRegistry_omp"),
+          threadId: ThreadId.make("thread-omp-goal"),
+          settings: {
+            source: "local",
+            commandPath: "/usr/local/bin/omp",
+            commandArgs: ["acp"],
+          },
+          continuationEnabled: false,
+          runtime: {
+            sessionId,
+            initializeResult: defaultAcpInitializeResult({
+              protocolVersion: 1,
+              agentCapabilities: {},
+            }),
+            onPrompt: Effect.fn("ompGoal.onPrompt")(function* (_p, _o, ctrl) {
+              yield* emit(ctrl, {
+                sessionUpdate: "available_commands_update",
+                availableCommands: [
+                  {
+                    name: "goal",
+                    description: "Toggle goal mode",
+                    input: { hint: "[objective]" },
+                  },
+                ],
+              });
+              yield* ctrl.emitExtNotification("_omp/goal/update", {
+                sessionId,
+                goal: {
+                  objective: "Fix all tests",
+                  status: "paused",
+                  tokensUsed: 420,
+                  timeUsedSeconds: 12,
+                },
+              });
+              yield* emit(ctrl, u.chunk("Paused goal."));
+              return END_TURN;
+            }),
+          },
+        });
+
+        assert.equal((yield* reg.adapter.getCapabilities()).turns.supportsNativeGoals, false);
+
+        const result = yield* reg.thread.turn("/goal Fix all tests");
+        assert.equal(result.terminal.status, "completed");
+        assert.deepStrictEqual(reg.thread.currentProviderThread().goal, {
+          objective: "Fix all tests",
+          status: "paused",
+          tokensUsed: 420,
+          timeUsedSeconds: 12,
+        });
+        assert.equal((yield* reg.adapter.getCapabilities()).turns.supportsNativeGoals, true);
+      }).pipe(Effect.provide(layerTest)),
+  );
 });
