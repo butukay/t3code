@@ -1,3 +1,4 @@
+import "~/index.css";
 import type { ResolvedKeybindingsConfig } from "@t3tools/contracts/keybindings";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { useState } from "react";
@@ -161,4 +162,64 @@ it("locks background scroll on the owning pop-out window instead of the main win
   );
   expect(wheel(popout.document.body)).toBe(false);
   expect(popout.document.body.style.overflow).toBe("");
+});
+
+it("fits long model names like DeepSeek-V4.1-Flash-1214 without truncation", async () => {
+  await page.viewport(1280, 800);
+  const deepSeekName = "DeepSeek-V4.1-Flash-1214";
+  const keybindings: ResolvedKeybindingsConfig = [
+    {
+      shortcut: {
+        key: "1",
+        metaKey: false,
+        ctrlKey: true,
+        shiftKey: false,
+        altKey: false,
+        modKey: true,
+      },
+      command: "modelPicker.jump.1",
+      whenAst: { type: "identifier", name: "modelPickerOpen" },
+    },
+  ];
+  await using _screen = await render(
+    <ProviderModelPicker
+      environmentId={null}
+      activeInstanceId={instanceId}
+      model="deepseek-v4.1-flash-1214"
+      lockedProvider={null}
+      instanceEntries={deriveProviderInstanceEntries([
+        {
+          instanceId,
+          driver: ProviderDriverKind.make("codex"),
+          enabled: true,
+          installed: true,
+          version: null,
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-01-01T00:00:00.000Z",
+          models: [],
+          slashCommands: [],
+          skills: [],
+        },
+      ])}
+      keybindings={keybindings}
+      modelOptionsByInstance={
+        new Map([[instanceId, [{ slug: "deepseek-v4.1-flash-1214", name: deepSeekName }]]])
+      }
+      effortColumn={<div className="p-3 text-sm">Thinking Level</div>}
+      settingLabel="Choose model"
+      onInstanceModelChange={() => {}}
+    />,
+  );
+
+  await page.getByRole("button", { name: `Choose model: ${deepSeekName}` }).click();
+  const option = page.getByRole("option", { name: /DeepSeek-V4\.1-Flash-1214/ });
+  await expect.element(option).toBeVisible();
+  expect(option.element().querySelector("kbd")?.textContent).toBeTruthy();
+  const label = option.element().querySelector<HTMLElement>(".line-clamp-2");
+  expect(label).not.toBeNull();
+  expect(label!.scrollWidth).toBeLessThanOrEqual(label!.clientWidth);
+  expect(label!.scrollHeight).toBeLessThanOrEqual(label!.clientHeight);
+  const lineHeight = Number.parseFloat(getComputedStyle(label!).lineHeight);
+  expect(label!.getBoundingClientRect().height).toBeLessThanOrEqual(lineHeight * 1.25);
 });
