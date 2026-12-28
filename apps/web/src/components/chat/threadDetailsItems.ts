@@ -31,6 +31,8 @@ export const THREAD_DETAILS_ITEMS = [
   { id: "tasks", label: msg("Agent tasks"), defaultVisible: false },
   { id: "usage", label: msg("Usage limits"), defaultVisible: false },
   { id: "context", label: msg("Context window"), defaultVisible: false },
+  // oxlint-disable-next-line t3code/no-untranslated-copy -- fork-only throughput metric label
+  { id: "tps", label: "Throughput", defaultVisible: false },
   {
     id: "machineLoad",
     label: msg({ context: "thread details item: CPU, memory and disk use" })`Machine load`,
@@ -108,6 +110,8 @@ export const THREAD_DETAILS_BLOCKS = [
   { id: "tasks", group: null, label: msg("Agent tasks") },
   { id: "usage", group: null, label: msg("Usage limits") },
   { id: "context", group: null, label: msg("Context window") },
+  // oxlint-disable-next-line t3code/no-untranslated-copy -- fork-only throughput metric label
+  { id: "tps", group: null, label: "Throughput" },
   {
     id: "machineLoad",
     group: null,

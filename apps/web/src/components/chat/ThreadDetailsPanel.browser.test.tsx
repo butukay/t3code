@@ -230,6 +230,7 @@ import { ChatCanvasContext } from "./ChatCanvasContext";
 import { resolveChatCanvasLayout } from "./chatCanvasLayout";
 import { ThreadDetailsPanel } from "./ThreadDetailsPanel";
 import { ThreadDetailsContext } from "./ThreadDetailsUsage";
+import { ThreadDetailsTpsView } from "./ThreadDetailsTps";
 
 const threadRef: ScopedThreadRef = {
   environmentId: EnvironmentId.make("environment"),
@@ -617,4 +618,41 @@ it("gives screen readers the context row's details in its name, on an element wi
   // NVDA browse mode ignores the name of an element without a role.
   await expect.element(row).toHaveAttribute("role");
   await expect.element(row).toHaveAccessibleName(/cached.*output.*compact/i);
+});
+
+it("renders the TPS row with accessible throughput details and live indicator", async () => {
+  await using _screen = await render(
+    <ThreadDetailsTpsView
+      snapshot={{
+        current: {
+          turnId: "turn-2",
+          tokens: 420,
+          durationMs: 5_000,
+          tokensPerSecond: 84,
+          source: "reported",
+          streaming: false,
+          reasoningTokens: 120,
+        },
+        threadAverage: {
+          tokensPerSecond: 78.5,
+          totalTokens: 942,
+          totalDurationMs: 12_000,
+          turnCount: 2,
+        },
+      }}
+    />,
+  );
+
+  const row = page.getByLabelText(/^Throughput: 84\.0 tok\/s/);
+  await expect.element(row).toHaveAttribute("role", "img");
+  await expect.element(row).toHaveAccessibleName(/Last turn: 420 tokens in 5\.0s/);
+  await expect.element(row).toHaveAccessibleName(/Reasoning: 120 tokens/);
+  await expect.element(row).toHaveAccessibleName(/Thread avg: 78\.5 tok\/s \(2 turns\)/);
+});
+
+it("renders a placeholder TPS row while the first turn is waiting for output", async () => {
+  await using _screen = await render(<ThreadDetailsTpsView snapshot={null} waitingForOutput />);
+
+  const row = page.getByLabelText(/^Throughput: --/);
+  await expect.element(row).toHaveAccessibleName(/Waiting for output tokens/);
 });
